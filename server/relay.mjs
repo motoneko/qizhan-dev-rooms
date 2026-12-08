@@ -1,5 +1,13 @@
 import { createHmac, randomUUID, createHash } from "node:crypto";
 import { problem } from "./store.mjs";
+export const uncertainResponse = (error) =>
+  Boolean(
+    error?.pending ||
+      [502, 503, 504].includes(error?.status) ||
+      /响应超时|连接.*(?:中断|断开)|已提交过|正在处理中/.test(
+        error?.message || "",
+      ),
+  );
 export class Relay {
   constructor({ url, key, origin, fetchImpl = fetch }) {
     const u = new URL(url);
@@ -99,7 +107,7 @@ export class Relay {
     return this.rpc(
       auth,
       member.device,
-      "bridge/workspace/prepare",
+      "bridge/workspace/start",
       {
         cwd: member.cwd,
         provider: repo.provider,

@@ -1,7 +1,8 @@
 import { id, now, problem } from "./store.mjs";
 import { buildPrompt, parseReport } from "./prompts.mjs";
-import { headOf, checkVerdict } from "./relay.mjs";
+import { headOf, checkVerdict, uncertainResponse } from "./relay.mjs";
 import { syncQuestions } from "./conversation.mjs";
+import { readTurns, recoverDispatch } from "./recovery.mjs";
 const done = (j) => j.status === "done";
 const primary = (room, role) => {
   const m = room.members.find((m) => m.role === role);
@@ -23,6 +24,8 @@ const title = {
   first_review: "agy 首次审查",
   confirm: "Codex 复核",
   human_review: "等待你的审阅",
+  "review-synthesis": "agy 汇总并裁定审查争议",
+  "publish-review": "提交代码检视意见",
   "fix-review": "按你的结论修改",
 };
 export class Engine {
@@ -43,18 +46,57 @@ export class Engine {
   async tick() {
     const rows = this.store.db
       .prepare(
-        "SELECT id FROM runs WHERE status='running' ORDER BY updated LIMIT 8",
+        "SELECT id FROM runs WHERE status IN ('running','reconciling') ORDER BY updated LIMIT 8",
       )
       .all();
     await Promise.all(
       rows.map(async ({ id: key }) => {
         if (this.busy.has(key)) return;
+        const current = this.store.run(key, true);
+        if (current.status === "reconciling") {
+          if ((current.reconcileAfter || 0) <= now()) {
+            try {
+              await this.sync(this.store.room(current.room), current.auth, {
+                automatic: true,
+              });
+            } catch (e) {
+              this.syncFailed(current.id, e);
+            }
+          }
+          return;
+        }
         this.busy.add(key);
         try {
           await this.step(this.store.run(key, true));
         } catch (e) {
           const run = this.store.run(key, true);
           if (e.stale || run.status !== "running") return;
+          if (
+            uncertainResponse(e) &&
+            this.store
+              .jobs(run.id)
+              .some((j) =>
+                ["dispatching", "allocating", "preparing", "running"].includes(
+                  j.status,
+                ),
+              )
+          ) {
+            run.status = "reconciling";
+            run.reconcileAttempts = 0;
+            run.reconcileAfter = now() + 5000;
+            run.error =
+              "响应结果待确认，正在自动同步原生会话；请勿重复提交任务。";
+            this.store.saveRun(run);
+            this.store.message(
+              run.room,
+              "system",
+              "recovery",
+              run.error,
+              { run: run.id, recoverable: true },
+              `${run.id}:recovery:${run.version}`,
+            );
+            return;
+          }
           run.status = "blocked";
           run.error = e.message;
           this.store.saveRun(run);
@@ -72,6 +114,267 @@ export class Engine {
         }
       }),
     );
+  }
+  requestSync(room, auth) {
+    const active = this.store.active(room.id);
+    if (!active)
+      return { ok: true, notice: "房间历史已同步，当前没有未结束任务。" };
+    if (this.busy.has(active.id))
+      return { ok: true, notice: "后台正在处理当前任务，状态会自动更新。" };
+    // Reply promptly; a slow native RPC must not time out the sync button too.
+    void this.sync(room, auth).catch((e) => this.syncFailed(active.id, e));
+    return {
+      ok: true,
+      notice: "已开始同步原生会话，结果会自动更新；不会重复提交任务。",
+    };
+  }
+  syncFailed(key, error) {
+    const run = this.store.run(key);
+    if (error.stale) {
+      if (run.syncState === "running") {
+        run.syncState = "idle";
+        run.syncNotice = "流程状态已改变，可再次同步确认。";
+        this.store.saveRun(run);
+      }
+      return;
+    }
+    if (["done", "cancelled"].includes(run.status)) return;
+    run.syncState = "failed";
+    run.syncNotice = "同步暂未完成：" + error.message;
+    if (run.status === "reconciling") run.status = "blocked";
+    run.error = run.syncNotice;
+    this.store.saveRun(run);
+  }
+  async sync(room, auth, { automatic = false } = {}) {
+    const active = this.store.active(room.id);
+    if (!active)
+      return { ok: true, notice: "房间历史已同步，当前没有未结束任务。" };
+    if (this.busy.has(active.id))
+      return { ok: true, notice: "后台正在核对当前任务，状态会自动更新。" };
+    this.busy.add(active.id);
+    try {
+      const run = this.store.run(active.id, true);
+      const previousStatus = run.status;
+      run.syncState = "running";
+      run.syncNotice = "正在读取原生会话记录，不会重新发送任务。";
+      this.store.saveRun(run);
+      // Use the current read session, without renewing execution permission.
+      const errors = [];
+      let checkedJobs = 0;
+      for (const job of this.store.jobs(run.id)) {
+        if (
+          !["running", "dispatching", "allocating", "preparing"].includes(
+            job.status,
+          )
+        )
+          continue;
+        checkedJobs++;
+        try {
+          if (job.status === "preparing") {
+            const ready = await this.prepareWorkspace(
+              { ...run, auth },
+              room,
+              job,
+              true,
+            );
+            if (!ready && run.cancelRequested)
+              throw Object.assign(
+                problem(409, "审查目录仍在准备，结束后可同步确认终止"),
+                { pending: true },
+              );
+          } else if (job.status === "allocating") {
+            const matches = [];
+            let cursor = null;
+            const seen = new Set();
+            do {
+              const page = await this.relay.rpc(
+                auth,
+                job.member.device,
+                "thread/list",
+                {
+                  cwd: job.cwd,
+                  limit: 30,
+                  cursor,
+                  sortKey: "created_at",
+                },
+              );
+              matches.push(
+                ...(page.data || []).filter((t) => t.cwd === job.cwd),
+              );
+              cursor = page.nextCursor || null;
+              if (cursor && seen.has(cursor))
+                throw problem(502, "会话同步游标未前进");
+              seen.add(cursor);
+              if (seen.size > 100)
+                throw problem(409, "会话分配记录尚未核对完成");
+            } while (cursor && matches.length < 2);
+            if (matches.length !== 1)
+              throw problem(
+                409,
+                "尚不能唯一确认创建的独立会话，请在原遥控台核对",
+              );
+            job.thread = matches[0].id;
+            job.status = "new";
+            this.store.saveJob(job);
+            if (["develop", "fix-review"].includes(job.stage))
+              run.developerThread = job.thread;
+          } else if (run.cancelRequested) {
+            await this.checkStopped(job, auth, false);
+          } else {
+            await this.advanceJob({ ...run, auth }, room, job, {
+              readOnly: true,
+            });
+          }
+        } catch (e) {
+          errors.push({
+            message: `${job.role}：${e.message}`,
+            pending: uncertainResponse(e),
+          });
+        }
+      }
+      run.syncedAt = now();
+      if (run.cancelRequested && !errors.length) {
+        run.status = "cancelled";
+        run.error = "";
+        this.store.message(
+          room.id,
+          "system",
+          "notice",
+          "已确认原生任务结束，流程已终止。",
+          {},
+          `${run.id}:cancelled`,
+        );
+      } else if (errors.length) {
+        run.error = errors.map((e) => e.message).join("；");
+        if (automatic) run.reconcileAttempts = (run.reconcileAttempts || 0) + 1;
+        if (
+          automatic &&
+          errors.every((e) => e.pending) &&
+          run.reconcileAttempts < 3
+        ) {
+          run.status = "reconciling";
+          run.reconcileAfter = now() + 5000 * run.reconcileAttempts;
+        } else if (["running", "reconciling"].includes(run.status))
+          run.status = "blocked";
+      } else {
+        if (checkedJobs) run.error = "";
+        // A waiting-for-receipt flow can continue once confirmed, but a user
+        // pause, blocked flow or human decision must never be auto-resumed.
+        if (run.status === "reconciling") run.status = "running";
+      }
+      run.syncState = errors.length ? "failed" : "done";
+      run.syncNotice =
+        errors.length || run.error
+          ? "同步完成，仍需处理：" + run.error
+          : "已同步原生会话状态；不会重新发送任务，也不会自动继续已暂停的流程。";
+      this.store.saveRun(run);
+      if (previousStatus === "reconciling" && run.status !== "reconciling") {
+        this.store.message(
+          room.id,
+          "system",
+          "notice",
+          errors.length
+            ? "自动同步暂未确认结果，请点击同步任务状态继续核对：" + run.error
+            : "已确认原生执行记录，继续当前流程；未重复提交任务。",
+          { run: run.id },
+        );
+        if (errors.length) this.store.notify(run, run.syncNotice);
+      }
+      return { ok: true, notice: run.syncNotice };
+    } finally {
+      this.busy.delete(active.id);
+    }
+  }
+  async checkStopped(job, auth, interrupt) {
+    if (!job.thread) throw problem(409, "会话创建结果待确认，请先同步任务状态");
+    const turns = await readTurns(this.relay, auth, job);
+    if (job.status === "dispatching") {
+      await recoverDispatch(this.relay, auth, job, turns);
+      this.store.saveJob(job);
+    }
+    await syncQuestions(this.relay, auth, job, turns);
+    this.store.saveJob(job);
+    let turn = turns.find((t) => t.id === job.turn);
+    if (!turn)
+      throw problem(409, "尚不能确认原生任务是否结束，请先同步任务状态");
+    if (turn.status === "inProgress" && interrupt) {
+      let error;
+      try {
+        await this.relay.rpc(
+          auth,
+          job.member.device,
+          "turn/interrupt",
+          {
+            threadId: job.thread,
+            turnId: job.turn,
+          },
+          `${job.id}-cancel`,
+        );
+      } catch (e) {
+        error = e;
+      }
+      turn = (await readTurns(this.relay, auth, job)).find(
+        (t) => t.id === job.turn,
+      );
+      if (turn?.status === "inProgress" && error)
+        throw problem(
+          409,
+          "停止指令结果待确认，请点击同步任务状态；不会重复执行停止指令",
+        );
+    }
+    if (
+      !turn ||
+      !["completed", "interrupted", "failed", "cancelled"].includes(turn.status)
+    )
+      throw problem(409, "原生任务尚未确认结束，请稍后点击同步任务状态");
+    job.status = "cancelled";
+    job.pending = [];
+    job.questions = [];
+    this.store.saveJob(job);
+  }
+  async cancel(room, auth) {
+    await this.relay.control(auth);
+    const run = this.store.active(room.id);
+    if (!run) return { ok: true };
+    if (this.busy.has(run.id)) {
+      // Invalidates the in-flight state transition; wait before interrupting.
+      run.status = "paused";
+      this.store.saveRun(run);
+      return {
+        ok: true,
+        notice: "已暂停后续步骤，后台操作正在返回；请同步后再次终止任务。",
+      };
+    }
+    this.busy.add(run.id);
+    try {
+      run.status = "paused";
+      run.cancelRequested = true;
+      this.store.saveRun(run);
+      try {
+        for (const job of this.store.jobs(run.id)) {
+          if (["running", "dispatching"].includes(job.status))
+            await this.checkStopped(job, auth, true);
+          else if (["allocating", "preparing"].includes(job.status))
+            throw problem(409, "会话创建结果待确认，请先同步任务状态");
+        }
+        run.status = "cancelled";
+        run.error = "";
+        this.store.message(
+          room.id,
+          "you",
+          "notice",
+          "已终止流程；历史报告、代码和 PR 保留。",
+          {},
+          `${run.id}:cancelled`,
+        );
+      } catch (e) {
+        run.error = e.message;
+      }
+      this.store.saveRun(run);
+      return { ok: true, notice: run.error || "已终止任务。" };
+    } finally {
+      this.busy.delete(run.id);
+    }
   }
   move(run, stage) {
     run.stage = stage;
@@ -140,10 +443,17 @@ export class Engine {
   ) {
     let job = this.store
       .jobs(run.id)
-      .find((j) => j.stage === stage && j.round === run.round);
+      .find(
+        (j) =>
+          j.stage === stage &&
+          j.round === run.round &&
+          (stage !== "review-synthesis" ||
+            (j.revision || 0) === (run.reviewRevision || 0)),
+      );
     if (!job)
       job = this.store.createJob(run.id, role, stage, {
         round: run.round,
+        revision: stage === "review-synthesis" ? run.reviewRevision || 0 : 0,
         member: primary(room, role),
         independent,
         cwd,
@@ -155,37 +465,92 @@ export class Engine {
     await this.advanceJob(run, room, job);
     return this.store.job(job.id);
   }
-  async advanceJob(run, room, job) {
+  async prepareWorkspace(run, room, job, readOnly = false) {
+    let result;
+    if (!job.workspaceCommand) {
+      job.workspaceCommand = `${job.id}-workspace-async-${job.workspaceAttempt || 0}`;
+      job.workspaceParams = {
+        runId: job.workspaceAttempt
+          ? `${job.id}-${job.workspaceAttempt}`
+          : job.id,
+        role: job.role === "agy" ? "agy-review" : "codex-review",
+        sha: run.head,
+        number: Number(run.pr.number),
+      };
+      job.status = "preparing";
+      this.store.saveJob(job);
+      this.store.message(
+        run.room,
+        "system",
+        "preparation",
+        `正在准备 ${job.role} 的独立审查目录；后台会自动继续，无需反复授权。`,
+        { run: run.id, job: job.id },
+        `${job.workspaceCommand}:preparing`,
+      );
+    } else {
+      result = await this.relay.rpc(
+        run.auth,
+        job.member.device,
+        "bridge/workspace/status",
+        {
+          cwd: job.member.cwd,
+          operationId: job.workspaceCommand,
+        },
+      );
+    }
+    if (!result || ["not_found", "busy"].includes(result.state)) {
+      if (readOnly)
+        throw Object.assign(problem(409, "目录准备回执尚未确认，请稍后同步"), {
+          pending: true,
+        });
+      result = await this.relay.workspace(
+        run.auth,
+        job.member,
+        room.repo,
+        job.workspaceParams,
+        job.workspaceCommand,
+      );
+    }
+    job.workspaceState = result.state;
+    if (result.state === "ready") {
+      if (
+        !result.workspace?.cwd ||
+        result.workspace.head !== job.workspaceParams.sha
+      )
+        throw problem(409, "准备的审查目录或提交不匹配，未创建会话");
+      job.cwd = result.workspace.cwd;
+      job.status = "new";
+      job.workspaceRetryable = false;
+      this.store.saveJob(job);
+      return true;
+    }
+    this.store.saveJob(job);
+    if (["failed", "interrupted"].includes(result.state)) {
+      job.workspaceRetryable = true;
+      this.store.saveJob(job);
+      throw problem(
+        409,
+        result.error || "审查目录准备失败，请重试准备新的目录",
+      );
+    }
+    if (!["queued", "preparing", "busy"].includes(result.state))
+      throw problem(409, "目录准备状态未确认，请同步后继续");
+    return false;
+  }
+  async advanceJob(run, room, job, { readOnly = false } = {}) {
+    if (readOnly && ["new", "allocating"].includes(job.status)) return;
     const member = job.member;
     if (!job.cwd) {
       if (job.independent) {
-        const role = job.role === "agy" ? "agy-review" : "codex-review";
-        const workspace = await this.relay.workspace(
-          run.auth,
-          member,
-          room.repo,
-          { runId: job.id, role, sha: run.head, number: Number(run.pr.number) },
-          `${job.id}-workspace-${run.recovery || 0}`,
-        );
-        job.cwd = workspace.cwd;
+        if (!(await this.prepareWorkspace(run, room, job, readOnly))) return;
       } else if (["develop", "revise", "fix-review"].includes(job.stage)) {
-        if (!run.worktree) {
-          const workspace = await this.relay.workspace(
-            run.auth,
-            member,
-            room.repo,
-            {
-              runId: run.id,
-              role: "develop",
-              sha: run.kind === "develop" ? run.base : run.head,
-              ...(run.kind === "develop"
-                ? {}
-                : { number: Number(run.pr.number) }),
-            },
-            `${run.id}-workspace-${run.recovery || 0}`,
-          );
-          run.worktree = workspace.cwd;
-          run.branch = workspace.branch;
+        // Reuse the member's original Codex conversation and directory. Keep
+        // persisted bindings for already-dispatched legacy runs.
+        if (!run.developerThread) {
+          run.worktree = member.cwd;
+          run.developerThread = member.thread;
+          run.executionMode = "member-session";
+          if (run.kind !== "develop") run.branch = run.pr?.head?.ref;
           this.store.saveRun(run);
         }
         job.cwd = run.worktree;
@@ -268,7 +633,22 @@ export class Engine {
         .all(job.id)
         .some((row) => {
           const j = JSON.parse(row.data);
-          return j.thread === job.thread && j.member?.device === member.device;
+          // A missing report is a workflow problem, not a still-running native
+          // command. Do not leave another room's session locked forever.
+          if (
+            (j.repairable || j.retryable) &&
+            ["completed", "failed", "interrupted", "cancelled"].includes(
+              j.nativeStatus,
+            ) &&
+            !j.questions?.length &&
+            !j.pending?.length
+          )
+            return false;
+          return (
+            j.member?.device === member.device &&
+            (j.thread === job.thread ||
+              (!job.independent && !j.independent && j.cwd === job.cwd))
+          );
         });
       if (reserved)
         throw problem(409, "该会话正在处理另一个房间的任务，请等待结束后恢复");
@@ -299,9 +679,28 @@ export class Engine {
           });
       }
       if (this.store.run(run.id).status !== "running") return;
-      job.prompt = job.repairPrompt || buildPrompt(run, job, room);
-      job.status = "dispatching";
+      if (
+        run.executionMode === "member-session" &&
+        ["develop", "fix-review"].includes(job.stage) &&
+        !job.repairCount
+      ) {
+        const git = await this.relay.rpc(
+          run.auth,
+          member.device,
+          "bridge/workspace/read",
+          { cwd: job.cwd },
+        );
+        if (!git.clean)
+          throw problem(
+            409,
+            "Codex 原项目目录有未提交改动，请先处理后继续；不会覆盖或自动暂存",
+          );
+      }
       job.command = `${job.id}-turn-${job.repairCount || 0}`;
+      job.prompt =
+        `[QIZHAN_ATTEMPT:${job.command}]\n` +
+        (job.repairPrompt || buildPrompt(run, job, room));
+      job.status = "dispatching";
       this.store.saveJob(job);
       this.store.message(
         run.room,
@@ -331,44 +730,8 @@ export class Engine {
       return;
     }
     if (job.status === "dispatching") {
-      try {
-        const receipt = await this.relay.rpc(
-          run.auth,
-          member.device,
-          "turn/start",
-          { threadId: job.thread, input: [{ type: "text", text: job.prompt }] },
-          job.command,
-        );
-        if (receipt.turn?.id) {
-          job.turn = receipt.turn.id;
-          job.status = "running";
-          this.store.saveJob(job);
-        }
-      } catch {}
-    }
-    if (job.status === "dispatching") {
-      const snapshot = await this.relay.rpc(
-        run.auth,
-        member.device,
-        "thread/turns/list",
-        {
-          threadId: job.thread,
-          limit: 30,
-          sortDirection: "desc",
-          itemsView: "summary",
-        },
-      );
-      const found = snapshot.data?.find((t) =>
-        t.items?.some(
-          (i) =>
-            i.type === "userMessage" &&
-            i.content?.some((c) => c.text?.includes(`[QIZHAN_JOB:${job.id}]`)),
-        ),
-      );
-      if (!found)
-        throw problem(409, "尚未找到已提交作业，请检查原生会话，不能盲目重发");
-      job.turn = found.id;
-      job.status = "running";
+      const turns = await readTurns(this.relay, run.auth, job);
+      await recoverDispatch(this.relay, run.auth, job, turns);
       this.store.saveJob(job);
     }
     const state = await this.relay.rpc(run.auth, member.device, "bridge/state");
@@ -384,21 +747,16 @@ export class Engine {
       job.pending = [];
       this.store.saveJob(job);
     }
-    const snapshot = await this.relay.rpc(
-      run.auth,
-      member.device,
-      "thread/turns/list",
-      {
-        threadId: job.thread,
-        limit: 30,
-        sortDirection: "desc",
-        itemsView: "summary",
-      },
-    );
-    let turn = snapshot.data?.find((t) => t.id === job.turn);
-    if (!turn) return;
+    const snapshot = { data: await readTurns(this.relay, run.auth, job) };
+    let turn = snapshot.data.find((t) => t.id === job.turn);
+    if (!turn)
+      throw Object.assign(
+        problem(409, "原生会话中暂未找到该轮执行，请检查设备后再次同步"),
+        { pending: true },
+      );
     await syncQuestions(this.relay, run.auth, job, snapshot.data || []);
     turn = snapshot.data?.find((t) => t.id === job.turn) || turn;
+    job.nativeStatus = turn.status;
     if (turn.status === "inProgress" || job.questions?.length) {
       this.store.saveJob(job);
       return;
@@ -454,7 +812,13 @@ export class Engine {
         .filter(
           (j) =>
             j.round === run.round &&
-            ["running", "dispatching", "new", "allocating"].includes(j.status),
+            [
+              "running",
+              "dispatching",
+              "new",
+              "allocating",
+              "preparing",
+            ].includes(j.status),
         )) {
         if (job.turn && job.status === "running") {
           const page = await this.relay.rpc(
@@ -502,6 +866,9 @@ export class Engine {
       run.reviews = {};
       run.synthesis = null;
       run.consent = null;
+      run.reviewSummary = null;
+      run.reviewPublication = null;
+      run.reviewRevision = 0;
       run.status = "running";
       this.move(run, run.kind === "develop" ? "reviews" : "first_review");
       return false;
@@ -556,7 +923,7 @@ export class Engine {
         { cwd: j.cwd },
       );
       if (!git.clean)
-        throw problem(409, "隔离目录仍有未提交改动，请完成提交后继续");
+        throw problem(409, "开发目录仍有未提交改动，请完成提交后继续");
       if (j.report.commitSHA !== git.head)
         throw problem(409, "开发报告的提交与实际 Git HEAD 不一致");
       run.commit = git.head;
@@ -620,12 +987,17 @@ export class Engine {
     }
     if (run.stage === "reviews") {
       if (!(await this.currentPR(run, room))) return;
-      const jobs = await Promise.all([
+      const settled = await Promise.allSettled([
         this.ensureJob(run, room, "agy", "agy-review", { independent: true }),
         this.ensureJob(run, room, "codex", "codex-review", {
           independent: true,
         }),
       ]);
+      // Keep the run lock until both native submissions have settled, even if
+      // one times out. Otherwise sync/cancel could race the other submission.
+      const failed = settled.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
+      const jobs = settled.map((result) => result.value);
       if (!jobs.every(done)) return;
       run.reviews = { agy: jobs[0].report, codex: jobs[1].report };
       for (const j of jobs)
@@ -701,14 +1073,88 @@ export class Engine {
         { run: run.id, job: j.id, report: j.report },
         `${j.id}:report`,
       );
+      return this.move(run, "review-synthesis");
+    }
+    if (run.stage === "review-synthesis") {
+      if (!(await this.currentPR(run, room))) return;
+      const j = await this.ensureJob(run, room, "agy", "review-synthesis");
+      if (!done(j)) return;
+      run.reviewSummary = j.report;
+      if (
+        j.report.recommendation === "dispute" ||
+        j.report.needsHuman ||
+        j.report.disagreements.length
+      )
+        return this.ask(
+          run,
+          "review-dispute",
+          "主持人认为审查意见仍有争议，请先裁决。争议解决前不会提供提交审查入口。",
+          ["accept-agy", "accept-codex", "custom", "review-again", "finish"],
+          { reviews: run.reviews, review: j.report, head: run.head },
+        );
       run.stage = "human_review";
       return this.ask(
         run,
         "review",
-        "agy 首审和 Codex 复核已完成，请审阅后选择下一步。",
-        ["publish", "fix", "review-again", "finish"],
-        { reviews: run.reviews, head: run.head },
+        "主持人已合并并核对代码意见，未发现未解决争议。请审阅代码定位意见后选择下一步。",
+        ["publish", "revise-review", "fix", "review-again", "finish"],
+        { review: j.report, head: run.head },
       );
+    }
+    if (run.stage === "publish-review") {
+      if (!(await this.currentPR(run, room))) return;
+      const publication = run.reviewPublication;
+      if (!publication || publication.head !== run.head)
+        throw problem(409, "缺少当前提交的审查发布授权");
+      const member = primary(room, "agy");
+      const comments = await this.relay.forge(
+        run.auth,
+        member,
+        room.repo,
+        "review-comments",
+        { number: Number(run.pr.number) },
+      );
+      if (!Array.isArray(comments))
+        throw problem(409, "无法核对已发布的代码检视意见");
+      for (let index = 0; index < publication.comments.length; index++) {
+        const comment = publication.comments[index],
+          marker = `${publication.decision}-${index}`;
+        if (comments.some((c) => c.body?.includes(`<!-- qizhan:${marker} -->`)))
+          continue;
+        await this.relay.forge(
+          run.auth,
+          member,
+          room.repo,
+          "review-comment",
+          {
+            number: Number(run.pr.number),
+            sha: publication.head,
+            path: comment.path,
+            line: comment.line,
+            body: `${comment.severity} · ${comment.category} · ${comment.body}`,
+            marker,
+          },
+          true,
+          marker,
+        );
+        this.store.message(
+          run.room,
+          "agy",
+          "notice",
+          `已提交代码检视意见：${comment.path}:${comment.line}`,
+          { run: run.id, path: comment.path, line: comment.line },
+          marker,
+        );
+        return; // One external write per step; every retry checks the native marker.
+      }
+      run.status = "done";
+      this.store.saveRun(run);
+      const body = publication.comments.length
+        ? `agy 已提交 ${publication.comments.length} 条合并后的代码检视意见。`
+        : "主持人未发现需要提交的代码检视意见；未向 PR 讨论区发布报告。";
+      this.store.message(run.room, "agy", "notice", body, { run: run.id });
+      this.store.notify(run, body);
+      return;
     }
     if (run.stage === "ci") {
       if (!(await this.currentPR(run, room))) return;
@@ -806,31 +1252,14 @@ export class Engine {
     run.auth = auth;
     if (run.pr && choice !== "finish" && !(await this.currentPR(run, room)))
       throw problem(409, "PR 已有新提交，旧决策已失效并重新进入审查");
-    if (choice === "publish") {
-      if (!(await this.currentPR(run, room)))
-        throw problem(409, "PR 已有新提交，请重新审查后发布");
-      // Display the exact editable text before the user explicitly publishes it.
-      if (!text?.trim()) throw problem(400, "请填写并确认要公开发布的检视意见");
-      const comments = await this.relay.forge(
-        auth,
-        primary(room, "codex"),
-        room.repo,
-        "comments",
-        { number: Number(run.pr.number) },
-      );
-      const marker = `<!-- qizhan:${key} -->`;
-      if (!Array.isArray(comments)) throw problem(409, "无法核对已发布评论");
-      if (!comments.some((c) => c.body?.includes(marker)))
-        await this.relay.forge(
-          auth,
-          primary(room, "codex"),
-          room.repo,
-          "comment",
-          { number: Number(run.pr.number), body: text, marker: key },
-          true,
-          key,
-        );
-    }
+    if (
+      choice === "publish" &&
+      run.reviewSummary &&
+      (run.reviewSummary.recommendation === "dispute" ||
+        run.reviewSummary.needsHuman ||
+        run.reviewSummary.disagreements?.length)
+    )
+      throw problem(409, "审查争议尚未解决，不能提交");
     this.store.transaction(() => {
       this.store.resolveDecision(key, version, choice);
       run.humanGuidance = [
@@ -842,8 +1271,21 @@ export class Engine {
       run.status = "running";
       run.error = "";
       if (raw.kind === "round-limit") run.roundBudgetStart = run.round + 1;
-      if (choice === "finish" || choice === "publish") {
+      if (choice === "finish") {
         run.status = "done";
+      } else if (choice === "publish" && run.reviewSummary && !text.trim()) {
+        run.reviewPublication = {
+          decision: key,
+          head: run.head,
+          comments: run.reviewSummary.comments,
+        };
+        run.stage = "publish-review";
+      } else if (["publish", "revise-review"].includes(choice)) {
+        // Legacy decisions and new feedback must be synthesized before any
+        // external comment. The user sees the concrete merged result again.
+        run.reviewRevision = (run.reviewRevision || 0) + 1;
+        run.reviewSummary = null;
+        run.stage = "review-synthesis";
       } else if (choice === "fix")
         run.stage = run.kind === "develop" ? "revise" : "fix-review";
       else if (choice === "continue") {

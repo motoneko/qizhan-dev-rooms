@@ -27,3 +27,21 @@ SQLite WAL 保存房间/任务/消息/作业/通知/决策；每次外部动作�
 ## 发布
 
 所有仓库 feature 分支 → PR → 最新提交全部 CI 通过 → 合并部署。门户部署必须保留 compose.yml、compose.obsidian.yml、compose.claude.yml，并叠加 compose.rooms.yml。不重启正在执行的 Codex/agy/Claude 会话。若更新 agy 连接程序会中断其 ACP 子进程，先确认没有运行任务。
+
+## 房间管理与恢复
+
+`POST /rooms/:id/sync` 只读取原生 turn、消息和提问。按唯一 attempt 标记或旧任务完整提示词恢复丢失的提交回执，支持历史分页和省略 userMessage 的 summary；不重新发送 turn/start。保持暂停、等待裁决和执行授权不变。停止流程先检查原生 turn 的实际状态，已结束时不再发送 interrupt；回执不明时保持暂停并记录 cancelRequested，后续同步确认结束才能最终取消。同步、终止和引擎步骤使用同一运行锁。
+
+`rename`、`delete`、`restore` 使用与现有接口相同的签名与同源校验。delete 是软删除，有未结束任务时拒绝；回收站允许查询历史和恢复，禁止派发任务或变更成员。房间列表可按名称搜索及按 archived 过滤。
+
+新开发流程绑定成员 Codex 原会话及 cwd，后续确认和修改复用该绑定，分支由原生 Codex 根据提示创建与推送；未提交改动不自动清理。独立审查仍建立各自的 worktree 和全新上下文。已有开发绑定保留，防止升级时改换执行现场。
+
+设备回执超时（45 秒）不是任务未接收的证明。引擎将带有待确认作业的流程转为 `reconciling`，持久化核对次数和下次时间，最多三次只读恢复后转人工处理；已确认且此前仅等待回执的流程继续推进，用户暂停与人工决策保持不变。同步 HTTP 接口立即返回，后台通过同一运行锁完成查询，详情的 syncing/syncState/syncNotice 显示进度；不会因查询慢而让同步按钮也等待到超时。
+
+## 合并检视与发布边界
+
+合入审查在 confirm 后必经 review-synthesis。主持人报告必须包含各审查维度、原意见的取舍说明、未解决争议以及去重的代码定位 comments。recommendation=dispute、needsHuman=true 或 disagreements 非空时生成 review-dispute 决策，不提供 publish。人类裁决后从双方复核继续。
+
+publish 只接受当前 head 的已确认汇总，进入 publish-review 阶段；每次只提交一条行级意见，使用决策 ID 与序号组成标记，重试前先核对已发布的行级评论。项目机通过 Git 本地凭证访问平台，校验 PR head、相对路径、diff 新侧行号，并直接从 Git 对象读取引用代码。GitHub 使用 pulls/{number}/comments 的 commit_id/line/side，GitCode 使用同一 PR comments 接口的 path/position/position_type=text，不再调用 GitHub issues 评论或提交无定位的 GitCode 讨论。没有问题时不制造检视评论。PR head 变化使旧预览和发布授权失效。
+
+目录准备通过 bridge/workspace/start 异步受理，bridge/workspace/status 只读查询。操作编号与参数在发送前持久化；慢 checkout 不占连接程序全局 RPC 锁，不受单次 HTTP 的 45 秒等待限制。准备就绪并验证 head 后才创建独立会话和提交任务。半成品或有修改的审查目录不能作为 ready 复用。

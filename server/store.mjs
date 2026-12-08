@@ -69,12 +69,34 @@ export class Store {
     if (!r) throw problem(404, "房间不存在");
     return { ...r, ...JSON.parse(r.data), data: undefined };
   }
-  rooms() {
+  rooms({ archived = false, search = "" } = {}) {
     return this.db
       .prepare(
-        "SELECT id,name,updated,archived FROM rooms ORDER BY updated DESC LIMIT 200",
+        "SELECT id,name,updated,archived FROM rooms WHERE (?='all' OR archived=?) AND instr(lower(name),lower(?))>0 ORDER BY updated DESC LIMIT 500",
       )
-      .all();
+      .all(
+        archived === "all" ? "all" : "filter",
+        archived === true ? 1 : 0,
+        search,
+      );
+  }
+  renameRoom(key, name) {
+    this.db
+      .prepare("UPDATE rooms SET name=?,updated=? WHERE id=?")
+      .run(name, now(), key);
+    return this.room(key);
+  }
+  archiveRoom(key, archived) {
+    return this.transaction(() => {
+      if (archived && this.active(key))
+        throw problem(409, "房间仍有未结束流程，请先终止任务再删除");
+      if (!archived && this.rooms().length >= 200)
+        throw problem(409, "房间数量已达上限");
+      this.db
+        .prepare("UPDATE rooms SET archived=?,updated=? WHERE id=?")
+        .run(archived ? 1 : 0, now(), key);
+      return this.room(key);
+    });
   }
   createRoom(name, data) {
     if (this.rooms().length >= 200) throw problem(409, "房间数量已达上限");
@@ -92,9 +114,11 @@ export class Store {
   }
   saveRoom(room) {
     const { id: key, name, updated, archived, data, ...rest } = room;
-    this.db
-      .prepare("UPDATE rooms SET name=?,data=?,updated=?,archived=? WHERE id=?")
-      .run(name, JSON.stringify(rest), now(), archived ? 1 : 0, key);
+    // Member edits must not overwrite a concurrent rename or undo deletion.
+    const result = this.db
+      .prepare("UPDATE rooms SET data=?,updated=? WHERE id=? AND archived=0")
+      .run(JSON.stringify(rest), now(), key);
+    if (!result.changes) throw problem(409, "房间已删除，请先从回收站恢复");
   }
   message(room, actor, kind, body, data = {}, dedupe = null) {
     if (dedupe) {
@@ -177,6 +201,8 @@ export class Store {
   }
   createRun(room, data, auth) {
     return this.transaction(() => {
+      if (this.room(room).archived)
+        throw problem(409, "房间已删除，请先从回收站恢复");
       if (this.active(room))
         throw problem(409, "这个房间已有未结束任务，请暂停、结束或继续它");
       const key = id();

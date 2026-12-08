@@ -126,7 +126,21 @@ const server = http.createServer(async (req, res) => {
       else if (method === "thread/read" && /-session-/.test(p.threadId)) {
         statusReads.push(p);
         const i = Number(p.threadId.split("-").at(-1));
-        result = {thread: {id: p.threadId, status: {type: i % 5 === 0 ? nativeFirstStatus : i === 2 ? "unknown" : i === 3 ? "systemError" : "idle"}}};
+        result = {
+          thread: {
+            id: p.threadId,
+            status: {
+              type:
+                i % 5 === 0
+                  ? nativeFirstStatus
+                  : i === 2
+                    ? "unknown"
+                    : i === 3
+                      ? "systemError"
+                      : "idle",
+            },
+          },
+        };
       } else result = await relay.rpc({}, body.device, method, p, body.command);
       return json({ result });
     }
@@ -201,6 +215,43 @@ try {
     .last()
     .click();
   await page.getByRole("button", { name: "成员", exact: true }).waitFor();
+  await page.getByRole("button", { name: "同步任务状态", exact: true }).click();
+  await page
+    .getByRole("status")
+    .filter({ hasText: "当前没有未结束任务" })
+    .waitFor();
+  await page.getByRole("button", { name: "房间管理", exact: true }).click();
+  await page.getByLabel("新的房间名称").fill("重命名验收组");
+  await page.getByRole("button", { name: "保存名称", exact: true }).click();
+  await page
+    .locator(".room-heading strong")
+    .filter({ hasText: "重命名验收组" })
+    .waitFor();
+  await page.getByLabel("搜索房间").fill("没有匹配的名字");
+  await page.getByText("没有匹配的房间。", { exact: true }).waitFor();
+  await page.getByLabel("搜索房间").fill("验收");
+  await page
+    .locator(".room-list")
+    .getByRole("button", { name: "重命名验收组", exact: true })
+    .waitFor();
+  await page.getByLabel("搜索房间").fill("");
+  const beforeDelete = store.rooms()[0].id;
+  await page.getByRole("button", { name: "房间管理", exact: true }).click();
+  await page.getByRole("button", { name: "删除房间", exact: true }).click();
+  await page
+    .getByRole("button", { name: "确认移到回收站", exact: true })
+    .click();
+  await page
+    .getByText("此房间在回收站中，历史仍可查看。打开「房间管理」即可恢复。", {
+      exact: true,
+    })
+    .waitFor();
+  assert.equal(store.rooms().length, 0);
+  assert.equal(await page.getByLabel("发给协作房间的指令").count(), 0);
+  await page.getByRole("button", { name: "房间管理", exact: true }).click();
+  await page.getByRole("button", { name: "恢复房间", exact: true }).click();
+  await page.getByRole("button", { name: "成员", exact: true }).waitFor();
+  assert.equal(store.rooms()[0].id, beforeDelete);
   await page.getByRole("button", { name: "成员", exact: true }).click();
   await page.locator("summary").filter({ hasText: "/work/project" }).waitFor();
   assert.deepEqual(catalogRequests.at(-1), { device: "agy", mode: "loaded" });
@@ -247,12 +298,17 @@ try {
     assert.equal(await row.locator(".session-status").innerText(), label);
   }
   nativeFirstStatus = "idle";
-  await page.getByRole("button", {name: /^agy 项目会话 0\s*空闲$/}).waitFor();
+  await page.getByRole("button", { name: /^agy 项目会话 0\s*空闲$/ }).waitFor();
   assert(statusReads.length > 0);
-  assert(statusReads.every(p => p.includeTurns === false));
+  assert(statusReads.every((p) => p.includeTurns === false));
   nativeFirstStatus = "active";
-  await page.getByRole("button", {name: /^agy 项目会话 0\s*运行中$/}).waitFor();
-  assert.equal(await page.getByRole("button", {name: /agy 项目会话/}).count(), 5);
+  await page
+    .getByRole("button", { name: /^agy 项目会话 0\s*运行中$/ })
+    .waitFor();
+  assert.equal(
+    await page.getByRole("button", { name: /agy 项目会话/ }).count(),
+    5,
+  );
   await page.getByRole("button", { name: "更多会话" }).click();
   await page
     .getByRole("button", { name: /^agy 项目会话 5\s*运行中$/ })
@@ -289,9 +345,7 @@ try {
     path: "test-results/rooms-dispute.png",
     fullPage: true,
   });
-  await page
-    .getByLabel("裁决说明 / 要公开发布的检视意见")
-    .fill("按照两份报告证据复核");
+  await page.getByLabel("裁决说明 / 补充要求").fill("按照两份报告证据复核");
   relay.dispute = false;
   await page.getByRole("button", { name: "按我的裁决复审" }).click();
   await page
@@ -299,29 +353,88 @@ try {
     .waitFor({ timeout: 30000 });
   assert.equal(relay.pr.draft, false);
   for (const kind of ["optix", "inference"]) {
+    relay.reviewDispute = kind === "optix";
     r = await page.request.post(
       origin + `/codex/api/rooms/rooms/${room.id}/start`,
       { data: { kind, number: 9, text: "review PR #9" } },
     );
     assert.equal(r.status(), 200);
+    if (kind === "optix") {
+      await page
+        .getByRole("button", { name: "按 Codex 意见复审", exact: true })
+        .waitFor({ timeout: 30000 });
+      assert.equal(
+        await page
+          .getByRole("button", { name: "提交审查", exact: true })
+          .count(),
+        0,
+      );
+      assert.equal(relay.comments.length, 0);
+      await page
+        .getByLabel("裁决说明 / 补充要求")
+        .fill("只保留已经确认的非阻塞影响，不把可能性当事实");
+      relay.reviewDispute = false;
+      await page
+        .getByRole("button", { name: "按 Codex 意见复审", exact: true })
+        .click();
+    }
     await page
-      .getByRole("button", { name: "发布检视意见", exact: true })
+      .getByRole("button", { name: "提交审查", exact: true })
       .waitFor({ timeout: 30000 });
     assert.equal(relay.comments.length, kind === "optix" ? 0 : 1);
     if (kind === "optix") {
-      await page
-        .getByLabel("裁决说明 / 要公开发布的检视意见")
-        .fill("人工确认：三个维度均已复核，无阻塞。");
+      assert.ok((await page.locator(".review-comment-preview").count()) > 0);
       assert.equal(relay.comments.length, 0);
-      await page
-        .getByRole("button", { name: "发布检视意见", exact: true })
-        .click();
+      await page.getByRole("button", { name: "提交审查", exact: true }).click();
     } else
       await page.getByRole("button", { name: "结束任务", exact: true }).click();
     await page
       .getByRole("button", { name: "开始协作", exact: true })
       .waitFor({ timeout: 30000 });
   }
+  // Reproduce stale room state after a native task was already interrupted.
+  const stale = store.createRun(
+    room.id,
+    { kind: "develop", number: 1, round: 0 },
+    { session: "s".repeat(64) },
+  );
+  stale.status = "paused";
+  store.saveRun(stale);
+  const member = store.room(room.id).members.find((m) => m.role === "agy");
+  const staleJob = store.createJob(stale.id, "agy", "plan", {
+    member,
+    thread: member.thread,
+    turn: "already-interrupted",
+    cwd: member.cwd,
+  });
+  staleJob.status = "running";
+  store.saveJob(staleJob);
+  relay.threads.get(member.thread).turns.push({
+    id: "already-interrupted",
+    status: "interrupted",
+    items: [],
+  });
+  await page.getByRole("button", { name: "终止任务", exact: true }).waitFor();
+  await page.getByRole("button", { name: "同步任务状态", exact: true }).click();
+  await page
+    .getByRole("status")
+    .filter({ hasText: "同步完成，仍需处理" })
+    .waitFor();
+  await page.getByRole("button", { name: "终止任务", exact: true }).click();
+  await page.getByRole("button", { name: "开始协作", exact: true }).waitFor();
+  assert.equal(store.run(stale.id).status, "cancelled");
+  assert.equal(
+    relay.calls.filter((c) => c.method === "turn/interrupt").length,
+    0,
+  );
+  const originalCodex = store
+    .room(room.id)
+    .members.find((m) => m.role === "codex").thread;
+  const dev = store.db
+    .prepare("SELECT data FROM jobs WHERE stage='develop'")
+    .all()
+    .map((j) => JSON.parse(j.data));
+  assert(dev.length > 0 && dev.every((j) => j.thread === originalCodex));
   assert.equal(relay.comments.length, 1);
   assert.ok((await page.getByRole("button", { name: /查看过程/ }).count()) > 0);
   await page.getByRole("button", { name: "全屏", exact: true }).click();
@@ -362,7 +475,7 @@ try {
   });
   assert.deepEqual(errors, []);
   console.log(
-    "Browser: create room, lazy picker, unlock, dispute/review, explicit publish, fullscreen, privacy and mobile passed",
+    "Browser: room CRUD/search/recycle, read-only sync/stale cancel, original Codex execution, lazy picker, unlock, dispute/review, explicit publish, fullscreen, privacy and mobile passed",
   );
 } finally {
   clearInterval(tick);

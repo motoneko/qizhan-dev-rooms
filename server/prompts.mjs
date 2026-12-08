@@ -24,7 +24,7 @@ export function buildPrompt(run, job, room) {
         "先阅读 issue 与本地代码，分析需求、边界、实现方案及验证步骤，形成给 Codex 的可执行方案。不要修改代码或创建 PR。结果字段 plan（字符串）、risks（数组）、needsHuman（布尔）、questions（数组）。";
       break;
     case "develop":
-      task = `根据 issue 和主持人方案开发，提交到分支 ${run.branch}，运行适当测试，使用 git push 发布这个分支。PR 由房间的仓库连接程序为你创建 Draft。不要自行创建第二个 PR。只能修改当前隔离目录。\n主持人方案：${run.plan?.plan || ""}\n结果字段 summary、commitSHA、tests（{command,result,evidence} 数组）、needsHuman、questions。`;
+      task = `根据 issue 和主持人方案开发，提交到分支 ${run.branch}，运行适当测试，使用 git push 发布这个分支。PR 由房间的仓库连接程序为你创建 Draft。不要自行创建第二个 PR。在当前项目目录执行，先确认工作区干净，再从基线 ${run.base} 创建并切换分支 ${run.branch}（已有同名分支则核对后续作）。不得丢弃、覆盖或自动暂存已有改动，不得切换到默认分支执行开发。\n主持人方案：${run.plan?.plan || ""}\n结果字段 summary、commitSHA、tests（{command,result,evidence} 数组）、needsHuman、questions。`;
       break;
     case "agy-review":
     case "codex-review":
@@ -41,7 +41,14 @@ export function buildPrompt(run, job, room) {
       break;
     case "revise":
     case "fix-review":
-      task = `按已经达成一致或用户明确裁决的要求修改代码并测试，提交推送到指定 PR 源分支，只能 fast-forward，不得强推。不要改变 PR 的 Draft 状态，由房间检查最新 head 后处理。\n修改要求：${JSON.stringify(run.synthesis || run.reviews || {})}\n目标 PR 源仓库：${run.pr?.head?.repo?.html_url || room.repo.url}\n目标 PR 源分支：${run.pr?.head?.ref || run.branch}\n结果字段 summary、commitSHA、tests、needsHuman、questions。`;
+      task = `按已经达成一致或用户明确裁决的要求修改代码并测试，提交推送到指定 PR 源分支，只能 fast-forward，不得强推。不要改变 PR 的 Draft 状态，由房间检查最新 head 后处理。\n修改要求：${JSON.stringify(run.synthesis || run.reviews || {})}\n在当前项目目录核对并安全切换到该 PR 的源分支；有未提交改动或分支不匹配无法安全继续时设置 needsHuman:true，不要重置、覆盖或自动暂存已有工作。\n目标 PR 源仓库：${run.pr?.head?.repo?.html_url || room.repo.url}\n目标 PR 源分支：${run.pr?.head?.ref || run.branch}\n结果字段 summary、commitSHA、tests、needsHuman、questions。`;
+      break;
+    case "review-synthesis":
+      task = `你是主持人，请合并 agy 首审与 Codex 复核，逐项复核同一问题并去重，不能简单拼接两份报告。使用本机 Git 凭证及 git show/git diff 阅读锁定 head 的真实代码，选择 PR diff 中可评论的新侧代码行。不要发布评论、修改代码或合并 PR，发布由用户确认后通过本机仓库连接程序完成。
+agy：${JSON.stringify(run.reviews?.agy || {})}
+Codex：${JSON.stringify(run.reviews?.codex || {})}
+每一项检视意见要保留 severity、触发条件、实际影响、证据边界和建议；未做 EXPLAIN/压测等验证时不能把“可能”升级为既定事实，非阻塞 minor 不得写成阻塞。无充分证据的问题应明确删除并说明理由。有实质分歧无法用代码证据解决时 recommendation=dispute、needsHuman=true，并列出需要用户决定的具体问题。双方分歧解决前不能推荐提交。
+结果字段 summary、headSHA、recommendation:submit|dispute|no-findings、needsHuman（布尔）、categories（按既有审查维度给判定及证据）、resolutions（逐项说明原意见的合并/采纳/删除/争议及理由）、disagreements（尚未解决的争议数组）、comments（数组，每项 {id,category,severity:blocker|major|minor,path:仓库相对路径,line:当前提交的正整数行号,body:单一问题的精炼检视意见}）。comments 必须去重，最多 30 项；只选择锁定提交 PR 差异内可定位的行，不把整份审查报告放进 body。没有需提交的问题时 comments=[]、recommendation=no-findings。`;
       break;
     case "notify":
       task = `流程已经通过程序核对，请作为主持人给用户发出完成通知，概述修改/审查结果、PR 链接、验证结果和仍需留意的问题。不要进行额外代码或仓库操作。\n结论：${JSON.stringify(run.synthesis || run.reviews || {})}\n检查：${JSON.stringify(run.checks || {})}\n结果字段 summary。`;
@@ -79,9 +86,14 @@ export function parseReport(text, job, run) {
   )
     throw problem(409, "报告身份、阶段或长度不匹配");
   if (
-    ["agy-review", "codex-review", "confirm", "synthesize", "consent"].includes(
-      job.stage,
-    ) &&
+    [
+      "agy-review",
+      "codex-review",
+      "confirm",
+      "synthesize",
+      "consent",
+      "review-synthesis",
+    ].includes(job.stage) &&
     result.headSHA !== run.head
   )
     throw problem(409, "报告的审查提交不匹配，需重新审查");
@@ -111,6 +123,49 @@ export function parseReport(text, job, run) {
         !f.evidence.trim()
       )
         throw problem(409, "审查问题缺少有效分类或证据");
+  }
+  if (job.stage === "review-synthesis") {
+    if (
+      !["submit", "dispute", "no-findings"].includes(result.recommendation) ||
+      typeof result.needsHuman !== "boolean" ||
+      !Array.isArray(result.disagreements) ||
+      !Array.isArray(result.resolutions) ||
+      !Array.isArray(result.comments) ||
+      result.comments.length > 30 ||
+      !Array.isArray(result.categories) ||
+      categories[run.kind].some(
+        (category) =>
+          !result.categories.some(
+            (c) =>
+              c.category === category &&
+              ["clear", "issue", "uncertain"].includes(c.status) &&
+              typeof c.evidence === "string",
+          ),
+      )
+    )
+      throw problem(409, "主持人汇总缺少明确争议判断、审查维度或代码定位意见");
+    const keys = new Set();
+    for (const c of result.comments) {
+      if (
+        !c.id ||
+        typeof c.path !== "string" ||
+        c.path.startsWith("/") ||
+        c.path.split("/").includes("..") ||
+        /[\\\x00\r\n:]/.test(c.path) ||
+        !Number.isSafeInteger(c.line) ||
+        c.line < 1 ||
+        !categories[run.kind].includes(c.category) ||
+        !["blocker", "major", "minor"].includes(c.severity) ||
+        typeof c.body !== "string" ||
+        !c.body.trim() ||
+        c.body.length > 12000 ||
+        keys.has(c.id)
+      )
+        throw problem(409, "合并检视意见缺少有效代码位置、分类或正文");
+      keys.add(c.id);
+    }
+    if (result.recommendation === "no-findings" && result.comments.length)
+      throw problem(409, "无问题结论与待发布检视意见不一致");
   }
   if (job.stage === "consent" && typeof result.agree !== "boolean")
     throw problem(409, "Codex 未明确表示是否认可");
