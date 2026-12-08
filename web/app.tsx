@@ -495,6 +495,7 @@ function App() {
     [invite, setInvite] = useState(false),
     [devices, setDevices] = useState<Obj[]>([]),
     [device, setDevice] = useState(""),
+    [sessionScope, setSessionScope] = useState("loaded"),
     [catalog, setCatalog] = useState<Obj>({}),
     [directories, setDirectories] = useState<Obj>({}),
     [role, setRole] = useState("agy"),
@@ -506,6 +507,7 @@ function App() {
     [showNotices, setShowNotices] = useState(false);
   const selected = useRef(""),
     epoch = useRef(0),
+    catalogEpoch = useRef(0),
     tail = useRef<HTMLDivElement>(null),
     follow = useRef(true);
   async function act(fn: () => Promise<void>) {
@@ -588,18 +590,24 @@ function App() {
     window.addEventListener("keydown", handle);
     return () => window.removeEventListener("keydown", handle);
   }, []);
-  async function loadDevice(key: string) {
+  async function loadDevice(key: string, scope = sessionScope) {
+    const version = ++catalogEpoch.current;
     setDevice(key);
     setCatalog({});
     setDirectories({});
     const c = await native(key, "bridge/projects", {
-      mode: "active",
+      mode: scope,
       search: "",
     });
-    setCatalog(c);
+    if (catalogEpoch.current === version) setCatalog(c);
   }
   async function showInvite() {
     setInvite(true);
+    setSessionScope("loaded");
+    setDevice("");
+    setCatalog({});
+    setDirectories({});
+    catalogEpoch.current++;
     const list = await request("/codex/api/devices");
     setDevices(list);
     const first = list.find(
@@ -609,14 +617,16 @@ function App() {
         (role === "advisor" ||
           (d.device.info.provider === "agy" ? "agy" : "codex") === role),
     );
-    if (first) await loadDevice(first.device.id);
+    if (first) await loadDevice(first.device.id, "loaded");
   }
   async function loadDirectory(path: string, cursor: string | null = null) {
+    const version = catalogEpoch.current;
     const page = await native(device, "bridge/project/threads", {
       snapshot: catalog.snapshot,
       cwd: path,
       cursor,
     });
+    if (catalogEpoch.current !== version) return;
     setDirectories((old) => ({
       ...old,
       [path]: {
@@ -1137,6 +1147,7 @@ function App() {
       >
         <div className="form-fields">
           <Select
+            disabled={busy}
             aria-label="成员职责"
             value={role}
             options={[
@@ -1144,6 +1155,7 @@ function App() {
               { key: "codex", label: "Codex 执行人" },
             ]}
             onChange={(next) => {
+              catalogEpoch.current++;
               setRole(next);
               setDevice("");
               setCatalog({});
@@ -1158,6 +1170,7 @@ function App() {
             }}
           />
           <Select
+            disabled={busy}
             aria-label="在线设备"
             value={device}
             options={devices
@@ -1170,6 +1183,29 @@ function App() {
               .map((d) => ({ key: d.device.id, label: d.device.name }))}
             onChange={(key) => void act(() => loadDevice(key))}
           />
+          <Select
+            aria-label="会话范围"
+            disabled={busy}
+            value={sessionScope}
+            options={[
+              { key: "loaded", label: "当前已打开" },
+              { key: "active", label: "近 30 天会话" },
+            ]}
+            onChange={(scope) => {
+              setSessionScope(scope);
+              if (device) void act(() => loadDevice(device, scope));
+            }}
+          />
+          <p className="muted">
+            默认只显示在线设备上当前连接程序已打开的会话，包含正在执行和等待指令的会话。
+          </p>
+          {catalog.snapshot && !catalog.directories?.length && (
+            <p className="muted" role="status">
+              {sessionScope === "loaded"
+                ? "暂无已打开的会话。请先在遥控台打开项目会话，或切换到近 30 天会话。"
+                : "近 30 天暂无可加入的会话。"}
+            </p>
+          )}
           <div className="directory-list">
             {catalog.directories?.map((d: Obj) => (
               <details

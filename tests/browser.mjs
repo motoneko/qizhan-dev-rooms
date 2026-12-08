@@ -13,6 +13,7 @@ const key = "browser-fixture-secret-not-for-production",
   relay = new FakeRelay({ dispute: true }),
   engine = new Engine(store, relay);
 let unlocked = false;
+const catalogRequests = [];
 relay.control = async () => {
   if (!unlocked)
     throw Object.assign(new Error("请先解锁远程控制"), { status: 403 });
@@ -77,13 +78,20 @@ const server = http.createServer(async (req, res) => {
         p = body.rpc.params || {},
         method = body.rpc.method;
       let result;
-      if (method === "bridge/projects")
+      if (method === "bridge/projects") {
+        catalogRequests.push({ device: body.device, mode: p.mode });
         result = {
-          snapshot: "catalog",
-          directories: [{ path: "/work/project", count: 6 }],
+          snapshot: "catalog-" + p.mode,
+          directories: [
+            { path: "/work/project", count: 6 },
+            ...(p.mode === "active" ? [{ path: "/work/closed", count: 1 }] : []),
+          ],
         };
-      else if (method === "bridge/project/threads")
-        result = {
+      } else if (method === "bridge/project/threads")
+        result = p.cwd === "/work/closed" ? {
+          data: [{ id: "closed-session", name: "未打开的历史会话", cwd: p.cwd }],
+          nextCursor: null,
+        } : {
           data: Array.from({ length: p.cursor ? 1 : 5 }, (_, i) => ({
             id: body.device + "-session-" + (i + (p.cursor ? 5 : 0)),
             name: body.device + " 项目会话 " + (i + (p.cursor ? 5 : 0)),
@@ -166,6 +174,18 @@ try {
     .click();
   await page.getByRole("button", { name: "成员", exact: true }).waitFor();
   await page.getByRole("button", { name: "成员", exact: true }).click();
+  await page.locator("summary").filter({ hasText: "/work/project" }).waitFor();
+  assert.deepEqual(catalogRequests.at(-1), {device: "agy", mode: "loaded"});
+  assert.equal(await page.locator("summary").filter({hasText: "/work/closed"}).count(), 0);
+  await page.getByLabel("会话范围").click();
+  await page.getByRole("option", {name: "近 30 天会话", exact: true}).click();
+  await page.locator("summary").filter({hasText: "/work/closed"}).click();
+  await page.getByRole("button", {name: "未打开的历史会话", exact: true}).waitFor();
+  assert.deepEqual(catalogRequests.at(-1), {device: "agy", mode: "active"});
+  await page.getByLabel("会话范围").click();
+  await page.getByRole("option", {name: "当前已打开", exact: true}).click();
+  await page.locator("summary").filter({hasText: "/work/closed"}).waitFor({state: "detached"});
+  assert.equal(await page.getByRole("button", {name: "未打开的历史会话", exact: true}).count(), 0);
   await page.locator("summary").filter({ hasText: "/work/project" }).click();
   await page
     .getByRole("button", { name: "agy 项目会话 0", exact: true })
@@ -188,6 +208,7 @@ try {
   await page
     .getByRole("button", { name: "codex 项目会话 0", exact: true })
     .click();
+  assert.deepEqual(catalogRequests.at(-1), {device: "codex", mode: "loaded"});
   const room = store.rooms()[0];
   let r;
   assert.equal(
