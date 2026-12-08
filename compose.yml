@@ -1,0 +1,21 @@
+services:
+  rooms:
+    image: qizhan-dev-rooms:local
+    build: .
+    container_name: qizhan-dev-rooms
+    restart: unless-stopped
+    env_file: .env
+    volumes: [rooms-data:/data]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 160m
+    cpus: 0.5
+    pids_limit: 64
+    networks: [upstream]
+volumes:
+  rooms-data:
+networks:
+  upstream:
+    external: true
+    name: ${PORTAL_NETWORK:-sub2api-deploy_sub2api-network}
