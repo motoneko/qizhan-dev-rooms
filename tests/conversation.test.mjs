@@ -43,6 +43,7 @@ test("terminal answers beyond the first page and in later turns suppress old que
     { id: "one", status: "completed" },
   ]);
   assert.deepEqual(job.questions, []);
+  assert.equal(job.turn, "two");
   assert.equal(calls.length, 3);
   await syncQuestions(relay, {}, job, [
     { id: "two", status: "completed" },

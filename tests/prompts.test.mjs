@@ -143,3 +143,35 @@ test("repository parser allows only supported credential-free origins", () => {
   ])
     assert.throws(() => parseRepo(value));
 });
+test("GitCode Actions checks require matching head and complete successful runs", () => {
+  const data = {
+    sha,
+    pr: { head: { sha } },
+    complete: true,
+    workflowRuns: [
+      {
+        workflow_id: "unit",
+        workflow_name: "test",
+        event: "Push",
+        head_sha: sha,
+        status: "COMPLETED",
+        start_time: 10,
+      },
+      {
+        workflow_id: "unit",
+        workflow_name: "test",
+        event: "MR",
+        head_sha: sha,
+        status: "RUNNING",
+        start_time: 11,
+      },
+    ],
+  };
+  assert.equal(checkVerdict("gitcode", data, sha).state, "pending");
+  data.workflowRuns[1].status = "COMPLETED";
+  assert.equal(checkVerdict("gitcode", data, sha, ["test"]).state, "success");
+  data.complete = false;
+  assert.equal(checkVerdict("gitcode", data, sha).state, "unknown");
+  data.pr.head.sha = "b".repeat(40);
+  assert.equal(checkVerdict("gitcode", data, sha).state, "changed");
+});

@@ -395,10 +395,11 @@ export class Engine {
         itemsView: "summary",
       },
     );
-    const turn = snapshot.data?.find((t) => t.id === job.turn);
+    let turn = snapshot.data?.find((t) => t.id === job.turn);
     if (!turn) return;
     await syncQuestions(this.relay, run.auth, job, snapshot.data || []);
-    if (turn.status === "inProgress") {
+    turn = snapshot.data?.find((t) => t.id === job.turn) || turn;
+    if (turn.status === "inProgress" || job.questions?.length) {
       this.store.saveJob(job);
       return;
     }

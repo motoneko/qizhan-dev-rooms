@@ -890,13 +890,18 @@ function App() {
                     ) : (
                       <Markdown text={m.body} />
                     )}{" "}
-                    {m.kind === "job" &&
-                      run?.jobs?.find((j: Obj) => j.id === m.data.job) && (
-                        <JobTrace
-                          job={run.jobs.find((j: Obj) => j.id === m.data.job)}
-                          room={room.id}
-                        />
-                      )}{" "}
+                    {m.kind === "job" && m.data.job && (
+                      <JobTrace
+                        job={
+                          run?.jobs?.find((j: Obj) => j.id === m.data.job) || {
+                            id: m.data.job,
+                            stage: m.data.stage,
+                            status: "done",
+                          }
+                        }
+                        room={room.id}
+                      />
+                    )}{" "}
                     {m.kind === "pr" && m.data.url && (
                       <a href={m.data.url} target="_blank" rel="noreferrer">
                         打开 PR
@@ -1138,13 +1143,30 @@ function App() {
               { key: "agy", label: "agy 主持人" },
               { key: "codex", label: "Codex 执行人" },
             ]}
-            onChange={setRole}
+            onChange={(next) => {
+              setRole(next);
+              setDevice("");
+              setCatalog({});
+              setDirectories({});
+              const first = devices.find(
+                (d) =>
+                  d.online &&
+                  d.device.info?.ready &&
+                  (d.device.info.provider === "agy" ? "agy" : "codex") === next,
+              );
+              if (first) void act(() => loadDevice(first.device.id));
+            }}
           />
           <Select
             aria-label="在线设备"
             value={device}
             options={devices
-              .filter((d) => d.online && d.device.info?.ready)
+              .filter(
+                (d) =>
+                  d.online &&
+                  d.device.info?.ready &&
+                  (d.device.info.provider === "agy" ? "agy" : "codex") === role,
+              )
               .map((d) => ({ key: d.device.id, label: d.device.name }))}
             onChange={(key) => void act(() => loadDevice(key))}
           />
