@@ -478,3 +478,22 @@ textarea:focus {
     min-width: 75px;
   }
 }
+
+.session-choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+}
+.session-choice-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.session-status {
+  flex-shrink: 0;
+  white-space: nowrap;
+}

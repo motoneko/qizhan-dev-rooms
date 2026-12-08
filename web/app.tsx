@@ -138,6 +138,21 @@ function Report({ report }: { report: Obj }) {
     </div>
   );
 }
+function SessionStatus({ value }: { value: unknown }) {
+  const type = typeof value === "string" ? value : (value as Obj)?.type;
+  const state: Obj = {
+    active: { label: "运行中", color: "app-green" },
+    idle: { label: "空闲", color: "app-blue" },
+    notLoaded: { label: "未打开", color: "default" },
+    systemError: { label: "异常", color: "app-orange" },
+  };
+  const current = state[type] || { label: "状态未上报", color: "default" };
+  return (
+    <Tag color={current.color} className="session-status">
+      {current.label}
+    </Tag>
+  );
+}
 function reviewDraft(decision: Obj): string {
   if (!decision.data.choices.includes("publish")) return "";
   const reports = decision.data.reviews || {};
@@ -1236,7 +1251,12 @@ function App() {
                       })
                     }
                   >
-                    {t.name || t.preview || t.id}
+                    <span className="session-choice">
+                      <span className="session-choice-name">
+                        {t.name || t.preview || t.id}
+                      </span>
+                      <SessionStatus value={t.status} />
+                    </span>
                   </Button>
                 ))}
                 {directories[d.path]?.nextCursor && (
