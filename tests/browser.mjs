@@ -181,21 +181,19 @@ try {
   await page
     .getByRole("button", { name: "agy 项目会话 0", exact: true })
     .click();
-  // Second member uses the API through the same authenticated app; the picker is
-  // exercised above, and native agent contract tests cover provider validation.
+  await page.getByRole("button", { name: "成员", exact: true }).click();
+  await page.getByLabel("成员职责").click();
+  await page.getByText("Codex 执行人", { exact: true }).click();
+  await page.locator("summary").filter({ hasText: "/work/project" }).click();
+  await page
+    .getByRole("button", { name: "codex 项目会话 0", exact: true })
+    .click();
   const room = store.rooms()[0];
-  let r = await page.request.post(
-    origin + `/codex/api/rooms/rooms/${room.id}/members`,
-    {
-      data: {
-        device: "codex",
-        thread: "codex-original",
-        role: "codex",
-        name: "Codex 项目",
-      },
-    },
+  let r;
+  assert.equal(
+    store.room(room.id).members.find((m) => m.role === "codex").device,
+    "codex",
   );
-  assert.equal(r.status(), 200);
   await page.getByRole("button", { name: "解锁控制", exact: true }).click();
   await page.getByLabel("动态验证码").fill("123456");
   await page.getByRole("button", { name: "解锁远程控制", exact: true }).click();
@@ -247,6 +245,7 @@ try {
       .waitFor({ timeout: 30000 });
   }
   assert.equal(relay.comments.length, 1);
+  assert.ok((await page.getByRole("button", { name: /查看过程/ }).count()) > 0);
   await page.getByRole("button", { name: "全屏", exact: true }).click();
   assert.equal(
     await page.getByRole("navigation", { name: "全站导航" }).isVisible(),

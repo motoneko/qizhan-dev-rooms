@@ -388,7 +388,7 @@ export function createApp({
           JSON.stringify(answers) +
           "\n</send_user_message_question_reply>";
         const active = snapshot.data?.find((t) => t.status === "inProgress");
-        await relay.rpc(
+        const sent = await relay.rpc(
           auth,
           job.member.device,
           active ? "turn/steer" : "turn/start",
@@ -399,6 +399,7 @@ export function createApp({
           },
           b.command || randomUUID(),
         );
+        if (!active && sent.turn?.id) job.turn = sent.turn.id;
         job.answered = [...(job.answered || []), b.question];
         store.saveJob(job);
       }

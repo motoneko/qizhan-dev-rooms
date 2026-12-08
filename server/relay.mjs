@@ -60,12 +60,22 @@ export class Relay {
     return s;
   }
   async rpc(auth, device, method, params = {}, command = randomUUID()) {
-    const data = await this.request(auth, "/codex/api/rpc", {
-      device,
-      command,
-      tab: this.tab,
-      rpc: { method, params },
-    });
+    const request = { device, command, tab: this.tab, rpc: { method, params } };
+    let data = await this.request(auth, "/codex/api/rpc", request);
+    if (
+      data.error?.message === "会话不在本机允许的项目范围内" &&
+      params.threadId
+    ) {
+      // agy's in-memory session catalog is empty after adapter reconnect.
+      // Refresh metadata, then ask the agent to re-check its original scope.
+      await this.request(auth, "/codex/api/rpc", {
+        device,
+        command: randomUUID(),
+        tab: this.tab,
+        rpc: { method: "thread/list", params: { limit: 30 } },
+      });
+      data = await this.request(auth, "/codex/api/rpc", request);
+    }
     if (data.error) throw problem(409, data.error.message);
     return data.result || {};
   }
