@@ -84,21 +84,43 @@ const server = http.createServer(async (req, res) => {
           snapshot: "catalog-" + p.mode,
           directories: [
             { path: "/work/project", count: 6 },
-            ...(p.mode === "active" ? [{ path: "/work/closed", count: 1 }] : []),
+            ...(p.mode === "active"
+              ? [{ path: "/work/closed", count: 1 }]
+              : []),
           ],
         };
       } else if (method === "bridge/project/threads")
-        result = p.cwd === "/work/closed" ? {
-          data: [{ id: "closed-session", name: "未打开的历史会话", cwd: p.cwd }],
-          nextCursor: null,
-        } : {
-          data: Array.from({ length: p.cursor ? 1 : 5 }, (_, i) => ({
-            id: body.device + "-session-" + (i + (p.cursor ? 5 : 0)),
-            name: body.device + " 项目会话 " + (i + (p.cursor ? 5 : 0)),
-            cwd: "/work/project",
-          })),
-          nextCursor: p.cursor ? null : "more",
-        };
+        result =
+          p.cwd === "/work/closed"
+            ? {
+                data: [
+                  {
+                    id: "closed-session",
+                    name: "未打开的历史会话",
+                    status: { type: "notLoaded" },
+                    cwd: p.cwd,
+                  },
+                ],
+                nextCursor: null,
+              }
+            : {
+                data: Array.from({ length: p.cursor ? 1 : 5 }, (_, i) => ({
+                  id: body.device + "-session-" + (i + (p.cursor ? 5 : 0)),
+                  name: body.device + " 项目会话 " + (i + (p.cursor ? 5 : 0)),
+                  cwd: "/work/project",
+                  status:
+                    i === 0
+                      ? { type: "active" }
+                      : i === 1
+                        ? "idle"
+                        : i === 2
+                          ? null
+                          : i === 3
+                            ? { type: "systemError" }
+                            : { type: "idle" },
+                })),
+                nextCursor: p.cursor ? null : "more",
+              };
       else result = await relay.rpc({}, body.device, method, p, body.command);
       return json({ result });
     }
@@ -175,40 +197,62 @@ try {
   await page.getByRole("button", { name: "成员", exact: true }).waitFor();
   await page.getByRole("button", { name: "成员", exact: true }).click();
   await page.locator("summary").filter({ hasText: "/work/project" }).waitFor();
-  assert.deepEqual(catalogRequests.at(-1), {device: "agy", mode: "loaded"});
-  assert.equal(await page.locator("summary").filter({hasText: "/work/closed"}).count(), 0);
+  assert.deepEqual(catalogRequests.at(-1), { device: "agy", mode: "loaded" });
+  assert.equal(
+    await page.locator("summary").filter({ hasText: "/work/closed" }).count(),
+    0,
+  );
   await page.getByLabel("会话范围").click();
-  await page.getByRole("option", {name: "近 30 天会话", exact: true}).click();
-  await page.locator("summary").filter({hasText: "/work/closed"}).click();
-  await page.getByRole("button", {name: "未打开的历史会话", exact: true}).waitFor();
-  assert.deepEqual(catalogRequests.at(-1), {device: "agy", mode: "active"});
+  await page.getByRole("option", { name: "近 30 天会话", exact: true }).click();
+  await page.locator("summary").filter({ hasText: "/work/closed" }).click();
+  await page
+    .getByRole("button", { name: /未打开的历史会话.*未打开/ })
+    .waitFor();
+  assert.deepEqual(catalogRequests.at(-1), { device: "agy", mode: "active" });
   await page.getByLabel("会话范围").click();
-  await page.getByRole("option", {name: "当前已打开", exact: true}).click();
-  await page.locator("summary").filter({hasText: "/work/closed"}).waitFor({state: "detached"});
-  assert.equal(await page.getByRole("button", {name: "未打开的历史会话", exact: true}).count(), 0);
+  await page.getByRole("option", { name: "当前已打开", exact: true }).click();
+  await page
+    .locator("summary")
+    .filter({ hasText: "/work/closed" })
+    .waitFor({ state: "detached" });
+  assert.equal(
+    await page
+      .getByRole("button", { name: /未打开的历史会话.*未打开/ })
+      .count(),
+    0,
+  );
   await page.locator("summary").filter({ hasText: "/work/project" }).click();
   await page
-    .getByRole("button", { name: "agy 项目会话 0", exact: true })
+    .getByRole("button", { name: /^agy 项目会话 0\s*运行中$/ })
     .waitFor();
   assert.equal(
     await page.getByRole("button", { name: /agy 项目会话/ }).count(),
     5,
   );
+  for (const [i, label] of [
+    [0, "运行中"],
+    [1, "空闲"],
+    [2, "状态未上报"],
+    [3, "异常"],
+  ]) {
+    const row = page.getByRole("button", {
+      name: new RegExp(`^agy 项目会话 ${i}\\s*${label}$`),
+    });
+    assert.equal(await row.locator(".session-status").innerText(), label);
+  }
   await page.getByRole("button", { name: "更多会话" }).click();
   await page
-    .getByRole("button", { name: "agy 项目会话 5", exact: true })
+    .getByRole("button", { name: /^agy 项目会话 5\s*运行中$/ })
     .waitFor();
-  await page
-    .getByRole("button", { name: "agy 项目会话 0", exact: true })
-    .click();
+  await page.getByRole("button", { name: /^agy 项目会话 0\s*运行中$/ }).click();
   await page.getByRole("button", { name: "成员", exact: true }).click();
   await page.getByLabel("成员职责").click();
   await page.getByText("Codex 执行人", { exact: true }).click();
   await page.locator("summary").filter({ hasText: "/work/project" }).click();
   await page
-    .getByRole("button", { name: "codex 项目会话 0", exact: true })
+    .getByRole("button", { name: /^codex 项目会话 0\s*运行中$/ })
     .click();
-  assert.deepEqual(catalogRequests.at(-1), {device: "codex", mode: "loaded"});
+  assert.deepEqual(catalogRequests.at(-1), { device: "codex", mode: "loaded" });
   const room = store.rooms()[0];
   let r;
   assert.equal(
