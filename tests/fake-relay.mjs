@@ -3,16 +3,22 @@ import { categories } from "../server/prompts.mjs";
 export const baseSHA = "a".repeat(40),
   headSHA = "b".repeat(40);
 export class FakeRelay {
-  constructor({ dispute = false, checks = "success" } = {}) {
+  constructor({
+    dispute = false,
+    checks = "success",
+    reviewDispute = false,
+  } = {}) {
     this.calls = [];
     this.threads = new Map();
     this.pr = null;
     this.commit = baseSHA;
     this.dispute = dispute;
+    this.reviewDispute = reviewDispute;
     this.checks = checks;
     this.comments = [];
     this.failAfterSubmit = false;
     this.dispatches = new Map();
+    this.workspaces = new Map();
   }
   async control() {
     return { control: true };
@@ -34,16 +40,28 @@ export class FakeRelay {
       },
     }));
   }
-  async workspace(auth, member, repo, p) {
+  async workspace(auth, member, repo, p, command) {
     this.calls.push({ method: "workspace", member: member.role, p });
-    return {
-      cwd: "/work/isolation/" + p.runId + "/" + p.role,
-      head: p.sha,
-      branch: "qizhan/" + p.runId,
+    const result = {
+      state: "ready",
+      workspace: {
+        cwd: "/work/isolation/" + p.runId + "/" + p.role,
+        head: p.sha,
+        branch: "qizhan/" + p.runId,
+      },
     };
+    this.workspaces.set(command, result);
+    return result;
   }
   async forge(auth, member, repo, action, p = {}, write = false, command) {
-    this.calls.push({ method: "forge", action, p, write, command });
+    this.calls.push({
+      method: "forge",
+      action,
+      p,
+      write,
+      command,
+      member: member.role,
+    });
     switch (action) {
       case "inspect":
         return { default_branch: "main" };
@@ -100,11 +118,16 @@ export class FakeRelay {
       case "ready":
         this.pr.draft = false;
         return this.pr;
+      case "review-comments":
       case "comments":
         return this.comments;
+      case "review-comment":
       case "comment":
         this.comments.push({
           body: p.body + "\n<!-- qizhan:" + p.marker + " -->",
+          path: p.path,
+          line: p.line,
+          sha: p.sha,
         });
         return { id: "comment" };
       default:
@@ -114,6 +137,8 @@ export class FakeRelay {
   async rpc(auth, device, method, p = {}, command) {
     this.calls.push({ method, device, p, command });
     switch (method) {
+      case "bridge/workspace/status":
+        return this.workspaces.get(p.operationId) || { state: "not_found" };
       case "thread/start": {
         const key = randomUUID();
         this.threads.set(key, { cwd: p.cwd, turns: [] });
@@ -137,15 +162,32 @@ export class FakeRelay {
       case "bridge/questions":
         return { items: [] };
       case "bridge/messages":
-        return { items: [], nextCursor: null, after: null };
+        return {
+          items:
+            this.threads.get(p.threadId)?.turns.find((t) => t.id === p.turnId)
+              ?.items || [],
+          nextCursor: null,
+          after: null,
+        };
       case "bridge/workspace/read":
         return { head: this.commit, clean: true };
-      case "thread/turns/list":
+      case "thread/list":
         return {
-          data: [...(this.threads.get(p.threadId)?.turns || [])]
-            .reverse()
-            .slice(0, p.limit || 30),
+          data: [...this.threads.entries()]
+            .filter(([, t]) => !p.cwd || p.cwd === t.cwd)
+            .map(([id, t]) => ({ id, cwd: t.cwd })),
         };
+      case "thread/turns/list": {
+        const turns = [
+          ...(this.threads.get(p.threadId)?.turns || []),
+        ].reverse();
+        const start = Number(p.cursor || 0),
+          end = start + (p.limit || 30);
+        return {
+          data: turns.slice(start, end),
+          nextCursor: end < turns.length ? String(end) : null,
+        };
+      }
       case "turn/start": {
         if (this.dispatches.has(command)) return this.dispatches.get(command);
         const text = p.input[0].text,
@@ -190,6 +232,27 @@ export class FakeRelay {
             evidence: "checked relevant code",
           }));
         }
+        if (stage === "review-synthesis") {
+          report.recommendation = this.reviewDispute ? "dispute" : "submit";
+          report.needsHuman = this.reviewDispute;
+          report.resolutions = ["两份意见已去重并核对代码"];
+          report.disagreements = this.reviewDispute ? ["影响范围存在争议"] : [];
+          report.categories = categories[kind].map((category) => ({
+            category,
+            status: "clear",
+            evidence: "verified fixture",
+          }));
+          report.comments = [
+            {
+              id: "F1",
+              category: "leader_load",
+              severity: "minor",
+              path: "src/review.js",
+              line: 2,
+              body: "合并后的一条非阻塞加固建议，实际负载未确认。",
+            },
+          ];
+        }
         if (stage === "synthesize") {
           report.recommendation = this.dispute ? "dispute" : "accept";
           report.plan = "no further changes";
@@ -227,8 +290,13 @@ export class FakeRelay {
         }
         return result;
       }
-      case "turn/interrupt":
+      case "turn/interrupt": {
+        const turn = this.threads
+          .get(p.threadId)
+          ?.turns.find((t) => t.id === p.turnId);
+        if (turn) turn.status = "interrupted";
         return {};
+      }
       default:
         throw new Error("unsupported mock RPC " + method);
     }

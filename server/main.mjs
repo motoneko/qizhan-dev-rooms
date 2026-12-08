@@ -95,6 +95,8 @@ export function createApp({
         ? {
             ...store.publicRun(active),
             jobs: publicJobs(active),
+            syncing:
+              active.syncState === "running" && engine.busy.has(active.id),
             decisions: store.decisions(active.id),
           }
         : null,
@@ -106,7 +108,14 @@ export function createApp({
         control: await relay.request(auth, "/codex/api/session"),
         notifications: store.notificationList(),
       };
-    if (path === "/rooms" && method === "GET") return store.rooms();
+    if (path === "/rooms" && method === "GET")
+      return store.rooms({
+        archived:
+          url.searchParams.get("archived") === "all"
+            ? "all"
+            : url.searchParams.get("archived") === "1",
+        search: (url.searchParams.get("search") || "").slice(0, 100),
+      });
     if (path === "/rooms" && method === "POST") {
       const name = limited(b.name, 100, "房间名称"),
         repo = parseRepo(b.repository);
@@ -148,6 +157,18 @@ export function createApp({
         throw problem(400, "消息游标无效");
       return store.messages(room.id, { before, after });
     }
+    if (action === "restore" && method === "POST")
+      return detail(room.archived ? store.archiveRoom(room.id, false) : room);
+    if (room.archived && method !== "GET")
+      throw problem(409, "房间已删除，请先从回收站恢复");
+    if (action === "rename" && method === "POST")
+      return detail(
+        store.renameRoom(room.id, limited(b.name, 100, "房间名称")),
+      );
+    if (action === "delete" && method === "POST")
+      return detail(store.archiveRoom(room.id, true));
+    if (action === "sync" && method === "POST")
+      return engine.requestSync(room, auth);
     if (action === "members" && method === "POST") {
       if (store.active(room.id))
         throw problem(409, "结束当前流程后才能更换成员");
@@ -160,8 +181,10 @@ export function createApp({
           throw problem(409, "每个房间只能指定一位主持人和一位执行人");
         room.members.push(m);
       }
+      if (store.active(room.id))
+        throw problem(409, "房间已开始流程，不能更换成员");
       store.saveRoom(room);
-      return detail(room);
+      return detail(store.room(room.id));
     }
     if (action === "start" && method === "POST") {
       await relay.control(auth);
@@ -251,6 +274,33 @@ export function createApp({
         .run(receiptKey, JSON.stringify(result), now());
       return result;
     }
+    if (action === "retry-workspace" && method === "POST") {
+      await relay.control(auth);
+      const job = store.job(b.job),
+        run = job && store.run(job.run);
+      if (
+        !job ||
+        run.room !== room.id ||
+        !job.workspaceRetryable ||
+        job.thread ||
+        !["blocked", "paused"].includes(run.status) ||
+        run.cancelRequested
+      )
+        throw problem(409, "该作业不需要重试准备目录");
+      if (engine.busy.has(run.id))
+        throw problem(409, "任务正在同步，请稍后重试");
+      job.workspaceAttempt = (job.workspaceAttempt || 0) + 1;
+      delete job.workspaceCommand;
+      delete job.workspaceParams;
+      job.workspaceRetryable = false;
+      job.status = "new";
+      store.saveJob(job);
+      run.status = "running";
+      run.error = "";
+      store.saveRun(run);
+      store.authorizeRun(run.id, auth);
+      return { ok: true };
+    }
     if (["repair", "retry-job"].includes(action) && method === "POST") {
       await relay.control(auth);
       const job = store.job(b.job),
@@ -259,9 +309,12 @@ export function createApp({
         !job ||
         run.room !== room.id ||
         !(action === "repair" ? job.repairable : job.retryable) ||
-        run.status !== "blocked"
+        !["blocked", "paused"].includes(run.status) ||
+        run.cancelRequested
       )
         throw problem(409, "该作业当前不需要补交报告");
+      if (engine.busy.has(run.id))
+        throw problem(409, "任务正在同步，请稍后重试");
       const original = buildPrompt(run, job, room);
       const task = original.slice(original.indexOf("完成后在最终回答末尾"));
       job.repairPrompt = `[QIZHAN_JOB:${job.id}]\n上轮已经执行完成，但报告不符合约定。只根据现有证据补交结构化报告，不要再次修改、提交、推送或执行任务。阶段 ${job.stage}。原报告校验错误：${run.error}。\n${task}\n若你尚未完成，请设置 needsHuman:true 并说明；不要虚构结果。`;
@@ -298,6 +351,8 @@ export function createApp({
       if (b.action === "resume") {
         await relay.control(auth);
         if (run.status === "decision") throw problem(409, "请先处理决策卡片");
+        if (run.cancelRequested)
+          throw problem(409, "停止指令正在确认，请先同步任务状态");
         run.recovery = (run.recovery || 0) + 1;
         run.status = "running";
         run.error = "";
@@ -305,30 +360,7 @@ export function createApp({
         store.saveRun(run);
         return { ok: true };
       }
-      if (b.action === "cancel") {
-        run.status = "paused";
-        store.saveRun(run);
-        await relay.control(auth);
-        for (const job of store
-          .jobs(run.id)
-          .filter((j) => j.status === "running" && j.turn))
-          await relay.rpc(
-            auth,
-            job.member.device,
-            "turn/interrupt",
-            { threadId: job.thread, turnId: job.turn },
-            `${job.id}-cancel`,
-          );
-        run.status = "cancelled";
-        store.saveRun(run);
-        store.message(
-          room.id,
-          "you",
-          "notice",
-          "已终止流程；历史报告和 PR 保留。",
-        );
-        return { ok: true };
-      }
+      if (b.action === "cancel") return engine.cancel(room, auth);
       throw problem(400, "未知控制操作");
     }
     if (action === "decisions" && method === "POST")

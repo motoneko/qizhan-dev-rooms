@@ -42,3 +42,30 @@ test("refresh never relaxes a genuinely rejected project scope", async () => {
   );
   assert.equal(count, 3);
 });
+
+test("relay preserves timeout status for safe automatic reconciliation without retrying RPC", async () => {
+  let requests = 0;
+  const relay = new Relay({
+    url: "http://127.0.0.1:8094",
+    key: "test",
+    origin: "https://portal.test",
+    fetchImpl: async () => {
+      requests++;
+      return new Response(
+        JSON.stringify({ error: "响应超时，请同步会话状态；不要重复提交任务" }),
+        { status: 504 },
+      );
+    },
+  });
+  await assert.rejects(
+    relay.rpc(
+      { session: "test" },
+      "device",
+      "turn/start",
+      {},
+      "stable-command",
+    ),
+    (e) => e.status === 504 && /响应超时/.test(e.message),
+  );
+  assert.equal(requests, 1);
+});
