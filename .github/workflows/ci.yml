@@ -1,0 +1,41 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - name: Browser workflows, decision boundaries and mobile layout
+        run: npm run test:browser
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-screenshots
+          path: test-results/
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t qizhan-dev-rooms:ci .
+      - name: Fail closed and run without root, network access or a writable image
+        run: |
+          if docker run --rm --network none qizhan-dev-rooms:ci; then exit 1; fi
+          docker run -d --name rooms-test --network none --memory 160m --cpus 0.5 --pids-limit 64 --read-only --tmpfs /data:uid=1000,gid=1000 -e ROOMS_GATEWAY_KEY=ci-room-key-00000000000000000000000000000 -e CODEX_GATEWAY_KEY=ci-relay-key-00000000000000000000000000000 -e ROOMS_ORIGIN=https://portal.test qizhan-dev-rooms:ci
+          for i in $(seq 1 15); do
+            if docker exec rooms-test node server/main.mjs --healthcheck; then exit 0; fi
+            sleep 1
+          done
+          docker logs rooms-test
+          exit 1

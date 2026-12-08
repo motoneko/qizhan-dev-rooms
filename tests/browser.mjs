@@ -1,0 +1,296 @@
+import { chromium } from "playwright";
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import http from "node:http";
+import { randomUUID } from "node:crypto";
+import { Store } from "../server/store.mjs";
+import { Engine } from "../server/engine.mjs";
+import { createApp, signature } from "../server/main.mjs";
+import { FakeRelay } from "./fake-relay.mjs";
+const key = "browser-fixture-secret-not-for-production",
+  session = "a".repeat(64),
+  store = new Store(":memory:", key),
+  relay = new FakeRelay({ dispute: true }),
+  engine = new Engine(store, relay);
+let unlocked = false;
+relay.control = async () => {
+  if (!unlocked)
+    throw Object.assign(new Error("请先解锁远程控制"), { status: 403 });
+  return { control: true };
+};
+relay.request = async () => ({ control: unlocked });
+let origin, handler;
+const server = http.createServer(async (req, res) => {
+  try {
+    const json = (data) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    if (req.url === "/test/login") {
+      res.setHeader(
+        "Set-Cookie",
+        "fixture_session=yes; HttpOnly; SameSite=Strict; Path=/",
+      );
+      return json({ ok: true });
+    }
+    if (!(req.headers.cookie || "").includes("fixture_session=yes")) {
+      if (req.url.startsWith("/codex/")) {
+        res.writeHead(401);
+        res.end("{}");
+        return;
+      }
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.end("<title>栖站</title><p>请登录</p>");
+      return;
+    }
+    if (req.url === "/portal-api/navigation")
+      return json([
+        { id: "home", title: "首页", href: "/" },
+        { id: "rooms", title: "协作房间", href: "/rooms/" },
+        { id: "codex", title: "Codex 遥控台", href: "/codex/" },
+      ]);
+    if (req.url.startsWith("/portal-assets/")) {
+      res.setHeader(
+        "Content-Type",
+        req.url.endsWith(".js") ? "text/javascript" : "text/css",
+      );
+      res.end(
+        req.url.endsWith("theme.js")
+          ? "document.documentElement.dataset.theme=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'"
+          : "",
+      );
+      return;
+    }
+    if (req.url === "/codex/api/devices") return json(await relay.devices());
+    if (req.url === "/codex/api/unlock") {
+      unlocked = true;
+      return json({ ok: true });
+    }
+    if (req.url === "/codex/api/lock") {
+      unlocked = false;
+      return json({ ok: true });
+    }
+    if (req.url === "/codex/api/rpc") {
+      let raw = "";
+      for await (const b of req) raw += b;
+      const body = JSON.parse(raw),
+        p = body.rpc.params || {},
+        method = body.rpc.method;
+      let result;
+      if (method === "bridge/projects")
+        result = {
+          snapshot: "catalog",
+          directories: [{ path: "/work/project", count: 6 }],
+        };
+      else if (method === "bridge/project/threads")
+        result = {
+          data: Array.from({ length: p.cursor ? 1 : 5 }, (_, i) => ({
+            id: body.device + "-session-" + (i + (p.cursor ? 5 : 0)),
+            name: body.device + " 项目会话 " + (i + (p.cursor ? 5 : 0)),
+            cwd: "/work/project",
+          })),
+          nextCursor: p.cursor ? null : "more",
+        };
+      else result = await relay.rpc({}, body.device, method, p, body.command);
+      return json({ result });
+    }
+    // Emulate the authenticated portal, without exposing a test route in production.
+    const chunks = [];
+    for await (const b of req) chunks.push(b);
+    const body = Buffer.concat(chunks),
+      stamp = String(Date.now()),
+      nonce = randomUUID();
+    // Recreate a readable request because the gateway's body has been consumed.
+    const { Readable } = await import("node:stream");
+    const input = Readable.from(body.length ? [body] : []);
+    Object.assign(input, {
+      url: req.url,
+      method: req.method,
+      headers: {
+        ...req.headers,
+        origin: req.headers.origin || origin,
+        "x-room-time": stamp,
+        "x-room-nonce": nonce,
+        "x-room-session": session,
+        "x-room-signature": signature(
+          key,
+          stamp,
+          nonce,
+          session,
+          req.method,
+          req.url,
+          body,
+        ),
+      },
+    });
+    await handler(input, res);
+  } catch (e) {
+    res.writeHead(500);
+    res.end(JSON.stringify({ error: e.message }));
+  }
+});
+await new Promise((r) => server.listen(0, "0.0.0.0", r));
+origin = "http://127.0.0.1:" + server.address().port;
+handler = createApp({ store, relay, engine, key, origin }).handler;
+const tick = setInterval(() => void engine.tick(), 100);
+const browser = await chromium.launch({
+  headless: true,
+  args: ["--no-sandbox"],
+});
+await mkdir("test-results", { recursive: true });
+const errors = [];
+try {
+  const anon = await browser.newPage();
+  await anon.goto(origin + "/rooms/");
+  assert.equal(await anon.title(), "栖站");
+  assert.equal(await anon.getByRole("navigation").count(), 0);
+  assert.equal(
+    (await anon.request.get(origin + "/codex/api/rooms/rooms")).status(),
+    401,
+  );
+  await anon.close();
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 1050 },
+    serviceWorkers: "block",
+  });
+  const page = await context.newPage();
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.request.get(origin + "/test/login");
+  await page.goto(origin + "/rooms/");
+  await page.getByRole("button", { name: "创建房间", exact: true }).click();
+  await page.getByLabel("房间名称").fill("验收开发组");
+  await page.getByLabel("仓库链接").fill("https://github.com/test/repo");
+  await page
+    .getByRole("button", { name: "创建房间", exact: true })
+    .last()
+    .click();
+  await page.getByRole("button", { name: "成员", exact: true }).waitFor();
+  await page.getByRole("button", { name: "成员", exact: true }).click();
+  await page.locator("summary").filter({ hasText: "/work/project" }).click();
+  await page
+    .getByRole("button", { name: "agy 项目会话 0", exact: true })
+    .waitFor();
+  assert.equal(
+    await page.getByRole("button", { name: /agy 项目会话/ }).count(),
+    5,
+  );
+  await page.getByRole("button", { name: "更多会话" }).click();
+  await page
+    .getByRole("button", { name: "agy 项目会话 5", exact: true })
+    .waitFor();
+  await page
+    .getByRole("button", { name: "agy 项目会话 0", exact: true })
+    .click();
+  // Second member uses the API through the same authenticated app; the picker is
+  // exercised above, and native agent contract tests cover provider validation.
+  const room = store.rooms()[0];
+  let r = await page.request.post(
+    origin + `/codex/api/rooms/rooms/${room.id}/members`,
+    {
+      data: {
+        device: "codex",
+        thread: "codex-original",
+        role: "codex",
+        name: "Codex 项目",
+      },
+    },
+  );
+  assert.equal(r.status(), 200);
+  await page.getByRole("button", { name: "解锁控制", exact: true }).click();
+  await page.getByLabel("动态验证码").fill("123456");
+  await page.getByRole("button", { name: "解锁远程控制", exact: true }).click();
+  await page.getByLabel("Issue 或 PR 编号").fill("1");
+  await page
+    .getByLabel("发给协作房间的指令")
+    .fill("实现测试 issue，并独立双审");
+  await page.getByRole("button", { name: "开始协作", exact: true }).click();
+  await page
+    .getByRole("button", { name: "按我的裁决复审" })
+    .waitFor({ timeout: 30000 });
+  assert.equal(relay.pr.draft, true);
+  assert.equal(relay.comments.length, 0);
+  await page.screenshot({
+    path: "test-results/rooms-dispute.png",
+    fullPage: true,
+  });
+  await page
+    .getByLabel("裁决说明 / 要公开发布的检视意见")
+    .fill("按照两份报告证据复核");
+  relay.dispute = false;
+  await page.getByRole("button", { name: "按我的裁决复审" }).click();
+  await page
+    .getByRole("button", { name: "开始协作", exact: true })
+    .waitFor({ timeout: 30000 });
+  assert.equal(relay.pr.draft, false);
+  for (const kind of ["optix", "inference"]) {
+    r = await page.request.post(
+      origin + `/codex/api/rooms/rooms/${room.id}/start`,
+      { data: { kind, number: 9, text: "review PR #9" } },
+    );
+    assert.equal(r.status(), 200);
+    await page
+      .getByRole("button", { name: "发布检视意见", exact: true })
+      .waitFor({ timeout: 30000 });
+    assert.equal(relay.comments.length, kind === "optix" ? 0 : 1);
+    if (kind === "optix") {
+      await page
+        .getByLabel("裁决说明 / 要公开发布的检视意见")
+        .fill("人工确认：三个维度均已复核，无阻塞。");
+      assert.equal(relay.comments.length, 0);
+      await page
+        .getByRole("button", { name: "发布检视意见", exact: true })
+        .click();
+    } else
+      await page.getByRole("button", { name: "结束任务", exact: true }).click();
+    await page
+      .getByRole("button", { name: "开始协作", exact: true })
+      .waitFor({ timeout: 30000 });
+  }
+  assert.equal(relay.comments.length, 1);
+  await page.getByRole("button", { name: "全屏", exact: true }).click();
+  assert.equal(
+    await page.getByRole("navigation", { name: "全站导航" }).isVisible(),
+    true,
+  );
+  await page.getByRole("button", { name: "退出全屏", exact: true }).click();
+  const mobile = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    colorScheme: "dark",
+    serviceWorkers: "block",
+  });
+  const phone = await mobile.newPage();
+  phone.on("pageerror", (e) => errors.push(e.message));
+  await phone.request.get(origin + "/test/login");
+  await phone.goto(origin + "/rooms/");
+  await phone.getByRole("button", { name: "成员", exact: true }).waitFor();
+  assert.equal(
+    await phone.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth + 1,
+    ),
+    true,
+  );
+  assert.equal(
+    await phone.evaluate(() => document.documentElement.dataset.theme),
+    "dark",
+  );
+  assert.equal(
+    await phone.getByRole("navigation", { name: "全站导航" }).isVisible(),
+    true,
+  );
+  await phone.screenshot({
+    path: "test-results/rooms-mobile.png",
+    fullPage: true,
+  });
+  assert.deepEqual(errors, []);
+  console.log(
+    "Browser: create room, lazy picker, unlock, dispute/review, explicit publish, fullscreen, privacy and mobile passed",
+  );
+} finally {
+  clearInterval(tick);
+  engine.stop();
+  await browser.close();
+  await new Promise((r) => server.close(r));
+  store.close();
+}

@@ -1,0 +1,8 @@
+.git
+node_modules
+web/dist
+.env
+*.db
+*.sqlite*
+data
+test-results
