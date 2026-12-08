@@ -13,6 +13,8 @@ const key = "browser-fixture-secret-not-for-production",
   relay = new FakeRelay({ dispute: true }),
   engine = new Engine(store, relay);
 let unlocked = false;
+let nativeFirstStatus = "active";
+const statusReads = [];
 const catalogRequests = [];
 relay.control = async () => {
   if (!unlocked)
@@ -121,7 +123,11 @@ const server = http.createServer(async (req, res) => {
                 })),
                 nextCursor: p.cursor ? null : "more",
               };
-      else result = await relay.rpc({}, body.device, method, p, body.command);
+      else if (method === "thread/read" && /-session-/.test(p.threadId)) {
+        statusReads.push(p);
+        const i = Number(p.threadId.split("-").at(-1));
+        result = {thread: {id: p.threadId, status: {type: i % 5 === 0 ? nativeFirstStatus : i === 2 ? "unknown" : i === 3 ? "systemError" : "idle"}}};
+      } else result = await relay.rpc({}, body.device, method, p, body.command);
       return json({ result });
     }
     // Emulate the authenticated portal, without exposing a test route in production.
@@ -240,6 +246,13 @@ try {
     });
     assert.equal(await row.locator(".session-status").innerText(), label);
   }
+  nativeFirstStatus = "idle";
+  await page.getByRole("button", {name: /^agy 项目会话 0\s*空闲$/}).waitFor();
+  assert(statusReads.length > 0);
+  assert(statusReads.every(p => p.includeTurns === false));
+  nativeFirstStatus = "active";
+  await page.getByRole("button", {name: /^agy 项目会话 0\s*运行中$/}).waitFor();
+  assert.equal(await page.getByRole("button", {name: /agy 项目会话/}).count(), 5);
   await page.getByRole("button", { name: "更多会话" }).click();
   await page
     .getByRole("button", { name: /^agy 项目会话 5\s*运行中$/ })
