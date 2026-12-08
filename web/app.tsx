@@ -525,6 +525,45 @@ function App() {
     catalogEpoch = useRef(0),
     tail = useRef<HTMLDivElement>(null),
     follow = useRef(true);
+  const visibleSessionIDs = Object.values(directories)
+    .flatMap((page: Obj) => (page.data || []).map((t: Obj) => t.id))
+    .sort()
+    .join("\n");
+  useEffect(() => {
+    if (!invite || !device || !visibleSessionIDs) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const version = catalogEpoch.current;
+    async function poll() {
+      if (!document.hidden) {
+        const states = new Map<string, Obj>();
+        // Only poll lazily loaded rows, in small batches, without resuming
+        // native sessions or rebuilding the user's expanded directories.
+        const ids = visibleSessionIDs.split("\n");
+        for (let i = 0; i < ids.length && !stopped; i += 3) {
+          await Promise.all(ids.slice(i, i + 3).map(async (id) => {
+            try {
+              const r = await native(device, "thread/read", {threadId: id, includeTurns: false});
+              states.set(id, r.thread || {status: {type: "unknown"}});
+            } catch {
+              states.set(id, {status: {type: "unknown"}});
+            }
+          }));
+        }
+        if (stopped || catalogEpoch.current !== version) return;
+        setDirectories(old => Object.fromEntries(Object.entries(old).map(([path, page]) => [path, {
+          ...page,
+          data: page.data?.map((t: Obj) => {
+            const s = states.get(t.id);
+            return s ? {...t, status: s.status, opened: s.opened, openSource: s.openSource} : t;
+          }),
+        }])));
+      }
+      if (!stopped) timer = setTimeout(poll, 3500);
+    }
+    timer = setTimeout(poll, 3500);
+    return () => {stopped = true; clearTimeout(timer);};
+  }, [invite, device, visibleSessionIDs, catalog.snapshot]);
   async function act(fn: () => Promise<void>) {
     if (busy) return;
     setBusy(true);
